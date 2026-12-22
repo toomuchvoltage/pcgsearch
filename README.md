@@ -3,6 +3,9 @@ PCG-based 24-bit image block compression. Achieves ~92% compression against RAW 
 
 Here's an idea: use it as input to Nano Banana 3 for denoising and keep the savings!
 
+# What is this exactly?
+Tries to find a 32-bit PCG seed that re-generates the 4x4 24-bit RGB block with the lowest RMSE.
+
 # Test it out!
 Play with it here: https://jsfiddle.net/4L6hag2o/
 
