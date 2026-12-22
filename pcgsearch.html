@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>PCG-based 24-bit image block compression</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 820px; margin: 1rem auto; padding: 0 1rem; background: #0f172a; color: #e2e8f0; }
+  .card { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 1rem; margin-bottom: 1rem; }
+  .row { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: flex-end; }
+  .col { flex: 1; min-width: 130px; }
+  label { display: block; font-size: 0.75rem; color: #94a3b8; margin-bottom: 0.2rem; }
+  select, input { width: 100%; box-sizing: border-box; background: #0f172a; border: 1px solid #475569; color: #f8fafc; padding: 0.4rem; border-radius: 6px; font-family: monospace; }
+  button { background: #3b82f6; color: #fff; border: none; padding: 0.45rem 0.9rem; border-radius: 6px; font-weight: 600; cursor: pointer; }
+  button:disabled { background: #475569; cursor: not-allowed; }
+  button.stop { background: #ef4444; }
+  button.sec { background: #334155; }
+  .canvases { display: flex; flex-wrap: wrap; gap: 1.5rem; justify-content: center; margin-top: 0.75rem; }
+  canvas { width: 256px; height: 256px; image-rendering: pixelated; border: 1px solid #475569; background: #000; }
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 0.5rem; margin-top: 0.75rem; }
+  .sbox { background: #0f172a; padding: 0.45rem; border-radius: 6px; border: 1px solid #334155; font-family: monospace; font-size: 0.9rem; color: #38bdf8; }
+  .bar { width: 100%; height: 6px; background: #0f172a; border-radius: 4px; overflow: hidden; margin-top: 0.75rem; }
+  .fill { height: 100%; width: 0%; background: #22c55e; }
+  textarea { width: 100%; box-sizing: border-box; margin-top: 0.75rem; background: #0f172a; border: 1px solid #334155; color: #94a3b8; font-family: monospace; font-size: 0.75rem; padding: 0.4rem; border-radius: 6px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="row">
+    <div class="col"><label>Scene</label><select id="preset"><option value="portrait">Portrait</option><option value="landscape">Sunset</option><option value="bars">Color Bars</option></select></div>
+    <div class="col"><label>Upload</label><input type="file" id="fileIn" accept="image/*"></div>
+    <div class="col"><label>Seeds/Block</label><input type="number" id="iters" value="150000" step="25000"></div>
+    <button id="startBtn">Find Seeds</button>
+    <button id="stopBtn" class="stop" disabled>Stop</button>
+    <button id="copyBtn" class="sec" disabled>Copy JSON</button>
+  </div>
+  <div class="bar"><div class="fill" id="bar"></div></div>
+  <div class="stats">
+    <div class="sbox" id="done">0 / 4096</div>
+    <div class="sbox" id="rmse">RMSE: -</div>
+    <div class="sbox" id="spd">0 M/s</div>
+    <div class="sbox" id="thr">Threads</div>
+  </div>
+</div>
+<div class="card">
+  <div class="canvases">
+    <canvas id="src" width="256" height="256"></canvas>
+    <canvas id="out" width="256" height="256"></canvas>
+  </div>
+  <textarea id="outSeeds" rows="3" readonly placeholder="4,096 uint32 seeds..."></textarea>
+</div>
+<script>
+const $ = id => document.getElementById(id), sC = $('src').getContext('2d'), oC = $('out').getContext('2d');
+const TH = Math.min(navigator.hardwareConcurrency || 4, 16); $('thr').textContent = TH + ' Threads';
+let workers = [], allSeeds = new Uint32Array(4096);
+
+function wFn() {
+  const INV = 2.3283064365386963e-10;
+  const pcg = n => { let s = Math.imul(n, 747796405) + 2891336453 | 0, w = Math.imul(((s >>> ((s >>> 28) + 4)) ^ s), 277803737) | 0; return (((w >>> 22) ^ w) >>> 0) * INV; };
+  self.onmessage = e => {
+    const { start, targets, iters } = e.data, cnt = targets.length, seeds = new Uint32Array(cnt), px = new Float32Array(cnt * 48);
+    let sum = 0;
+    for (let b = 0; b < cnt; b++) {
+      const t = targets[b]; let bS = 0, bE = Infinity;
+      for (let i = 0; i < iters; i++) {
+        const seed = (Math.random() * 0x100000000) >>> 0; let mse = 0, ab = false;
+        for (let j = 0; j < 48; j++) {
+          const n = (seed + j) >>> 0; let s = Math.imul(n, 747796405) + 2891336453 | 0, w = Math.imul(((s >>> ((s >>> 28) + 4)) ^ s), 277803737) | 0;
+          const d = (((w >>> 22) ^ w) >>> 0) * INV - t[j]; mse += d * d;
+          if (mse >= bE) { ab = true; break; }
+        }
+        if (!ab && mse < bE) { bE = mse; bS = seed; }
+      }
+      seeds[b] = bS; sum += Math.sqrt(bE / 48);
+      for (let j = 0; j < 48; j++) px[b * 48 + j] = pcg((bS + j) >>> 0);
+    }
+    self.postMessage({ start, cnt, seeds, sum, px }, [seeds.buffer, px.buffer]);
+  };
+}
+
+function drawScene(t) {
+  sC.clearRect(0, 0, 256, 256);
+  if (t === 'portrait') {
+    sC.fillStyle = '#8c4a32'; sC.fillRect(0, 0, 256, 256);
+    sC.fillStyle = '#3b2338'; sC.beginPath(); sC.ellipse(128, 250, 95, 65, 0, Math.PI, 0); sC.fill();
+    sC.fillStyle = '#e5a988'; sC.beginPath(); sC.ellipse(128, 142, 52, 66, 0, 0, 7); sC.fill();
+    sC.fillStyle = '#2b1912'; sC.beginPath(); sC.ellipse(128, 125, 62, 72, 0, 2.7, 6.7); sC.fill();
+    sC.fillStyle = '#d4a373'; sC.beginPath(); sC.ellipse(128, 86, 98, 28, -0.18, 0, 7); sC.fill();
+    sC.fillStyle = '#1f1614'; sC.beginPath(); sC.arc(108, 136, 5, 0, 7); sC.arc(146, 136, 5, 0, 7); sC.fill();
+    sC.fillStyle = '#b84343'; sC.beginPath(); sC.ellipse(127, 174, 14, 6, 0, 0, 7); sC.fill();
+  } else if (t === 'landscape') {
+    sC.fillStyle = '#be185d'; sC.fillRect(0, 0, 256, 150);
+    sC.fillStyle = '#fef08a'; sC.beginPath(); sC.arc(180, 95, 28, 0, 7); sC.fill();
+    sC.fillStyle = '#1e1b4b'; sC.beginPath(); sC.moveTo(0, 150); sC.lineTo(128, 60); sC.lineTo(256, 150); sC.fill();
+    sC.fillStyle = '#0f172a'; sC.fillRect(0, 150, 256, 106);
+  } else ['#fff', '#ff0', '#0ff', '#0f0', '#f0f', '#f00', '#00f'].forEach((c, i) => { sC.fillStyle = c; sC.fillRect(i * 37, 0, 37, 256); });
+  oC.fillStyle = '#000'; oC.fillRect(0, 0, 256, 256);
+}
+
+$('preset').onchange = () => drawScene($('preset').value);
+$('fileIn').onchange = e => { const f = e.target.files[0]; if (!f) return; const img = new Image(); img.onload = () => { sC.drawImage(img, 0, 0, 256, 256); oC.fillRect(0, 0, 256, 256); }; img.src = URL.createObjectURL(f); };
+drawScene('portrait');
+
+function getBlocks() {
+  const d = sC.getImageData(0, 0, 256, 256).data, bl = new Array(4096);
+  for (let by = 0; by < 64; by++) for (let bx = 0; bx < 64; bx++) {
+    const b = new Float64Array(48);
+    for (let py = 0, k = 0; py < 4; py++) for (let px = 0; px < 4; px++) { const i = ((by * 4 + py) * 256 + (bx * 4 + px)) * 4; b[k++] = d[i] / 255; b[k++] = d[i + 1] / 255; b[k++] = d[i + 2] / 255; }
+    bl[by * 64 + bx] = b;
+  }
+  return bl;
+}
+
+function drawBatch(start, cnt, px) {
+  const tile = oC.createImageData(4, 4);
+  for (let b = 0; b < cnt; b++) {
+    const idx = start + b, base = b * 48;
+    for (let p = 0; p < 16; p++) {
+      tile.data[p * 4] = Math.round(Math.max(0, Math.min(1, px[base + p * 3])) * 255);
+      tile.data[p * 4 + 1] = Math.round(Math.max(0, Math.min(1, px[base + p * 3 + 1])) * 255);
+      tile.data[p * 4 + 2] = Math.round(Math.max(0, Math.min(1, px[base + p * 3 + 2])) * 255);
+      tile.data[p * 4 + 3] = 255;
+    }
+    oC.putImageData(tile, (idx % 64) * 4, Math.floor(idx / 64) * 4);
+  }
+}
+
+function stopAll() { workers.forEach(w => w.terminate()); workers = []; }
+
+$('startBtn').onclick = () => {
+  stopAll(); oC.fillRect(0, 0, 256, 256);
+  const bl = getBlocks(), iters = Number($('iters').value);
+  const url = URL.createObjectURL(new Blob(['(' + wFn.toString() + ')()'], { type: 'application/javascript' }));
+  allSeeds = new Uint32Array(4096); let next = 0, done = 0, sum = 0, t0 = performance.now();
+  $('startBtn').disabled = true; $('stopBtn').disabled = false; $('copyBtn').disabled = true;
+  const go = w => { if (next < 4096) { const start = next; next = Math.min(next + 8, 4096); w.postMessage({ start, targets: bl.slice(start, next), iters }); } };
+  for (let t = 0; t < TH; t++) {
+    const w = new Worker(url); workers.push(w);
+    w.onmessage = e => {
+      const { start, cnt, seeds, sum: s, px } = e.data;
+      allSeeds.set(seeds, start); drawBatch(start, cnt, px); done += cnt; sum += s;
+      $('bar').style.width = ((done / 4096) * 100).toFixed(1) + '%'; $('done').textContent = done + ' / 4096';
+      $('rmse').textContent = 'RMSE: ' + (sum / done).toFixed(4); $('spd').textContent = ((done * iters) / ((performance.now() - t0) / 1000) / 1e6).toFixed(1) + ' M/s';
+      if (done === 4096) { stopAll(); $('startBtn').disabled = false; $('stopBtn').disabled = true; $('copyBtn').disabled = false; $('outSeeds').value = JSON.stringify(Array.from(allSeeds)); }
+      else go(w);
+    };
+    go(w);
+  }
+};
+
+$('stopBtn').onclick = () => { stopAll(); $('startBtn').disabled = false; $('stopBtn').disabled = true; };
+$('copyBtn').onclick = () => navigator.clipboard.writeText($('outSeeds').value);
+</script>
+</body>
+</html>
